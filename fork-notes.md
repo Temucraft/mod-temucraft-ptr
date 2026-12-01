@@ -127,7 +127,7 @@ the shaman Garb (item set 796) on Wowhead, the rest are from the piece names and
 
 - The PTR Quartermaster's "Level-80 templates" menu lists `mod_ptrtemplate_index` rows with `Enable = 1` and, on
   choice, runs `Temucraft.PTR.Templates.ApplyCommand` (default `.template apply {name} {index}`) as the player,
-  through `ChatHandler::ParseCommands`. The player needs permission 104150 (linked to the player roles above).
+  through `ChatHandler::ParseCommands`. The player needs permission 104150 (linked to the PTR Player role 1000 only, so Live players never get it).
 - A `template` request in `mod_temucraft_ptr_copy` (from a launcher) is applied the same way at the named PTR
   character's next login.
 - Why a command and not a function call: the fork's apply code (`createTemplate::HandleApply`) is a class inside
