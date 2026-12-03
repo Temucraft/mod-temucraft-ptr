@@ -94,6 +94,7 @@ namespace TemucraftPtr
     struct Supply { uint32 item; uint32 count; uint32 classMask; };
 
     std::vector<Supply> sSupplies;
+    std::vector<std::pair<uint32, std::string>> sTemplates;   // mod_ptrtemplate_index (ID, Comment), read at startup and .reload config
     std::string sRealmNameEsc;
     QueryCallbackProcessor sCallbacks;
     std::unordered_set<uint32> sSeen;            // request ids this server took up since its start (world thread)
@@ -576,10 +577,15 @@ namespace TemucraftPtr
     }
 
     // ---------------------------------------------------------------- requests from players
-    std::vector<LiveChar> LiveCharsOf(uint32 account)
+    // The quartermaster's gossip (copy list, status, copy request) and .ptr status read the login DB asynchronously:
+    // the world thread never waits on it. Answers come back in TemucraftPtrWorld::OnUpdate (world thread), for the
+    // player if still online. The template list is cached (LoadTemplates).
+    void PrintStatus(ChatHandler& handler, QueryResult r);
+
+    std::vector<LiveChar> ReadLiveChars(QueryResult r)
     {
         std::vector<LiveChar> list;
-        if (QueryResult r = LoginDatabase.Query("SELECT `realm`, `guid`, `name`, `level` FROM `mod_temucraft_ptr_live_chars` WHERE `account` = {} ORDER BY `level` DESC, `name` LIMIT 20", account))
+        if (r)
             do
             {
                 Field* f = r->Fetch();
@@ -588,25 +594,62 @@ namespace TemucraftPtr
         return list;
     }
 
-    bool RequestCopy(ChatHandler& handler, uint32 account, LiveChar const& c, bool replace)
+    std::string LiveCharsQuery(uint32 account)
     {
-        if (QueryResult r = LoginDatabase.Query("SELECT COUNT(*) FROM `mod_temucraft_ptr_copy` WHERE `account` = {} AND `state` NOT IN ('done', 'failed')", account))
-            if (r->Fetch()[0].Get<uint64>() >= cfg.maxOpen)
-            {
-                handler.PSendSysMessage(TemucraftModuleText(MODULE, handler, 4, "|cff66ccffPTR:|r you already have {} copies on the way. Wait for them to finish (.ptr status)."), cfg.maxOpen);
-                return false;
-            }
-        uint32 ptrRealm = cfg.ptr ? RealmId() : cfg.ptrRealm;
-        LoginDatabase.Execute("INSERT INTO `mod_temucraft_ptr_copy` (`account`, `type`, `live_realm`, `live_guid`, `live_name`, `ptr_realm`, `ptr_name`, `replace_old`, `message`) "
-            "VALUES ({}, 'copy', {}, {}, '{}', {}, '{}', {}, 'Waiting for Live.')", account, c.realm, c.guid, Esc(c.name), ptrRealm, Esc(c.name), replace ? 1 : 0);
-        handler.PSendSysMessage(TemucraftModuleText(MODULE, handler, 5, "|cff66ccffPTR:|r copy of {} asked for{}. It shows on the PTR character list in a minute or so; .ptr status shows how far it is."),
-            c.name, replace ? TemucraftModuleText(MODULE, handler, 6, " (it replaces your earlier copy)") : "");
-        return true;
+        return Acore::StringFormat("SELECT `realm`, `guid`, `name`, `level` FROM `mod_temucraft_ptr_live_chars` WHERE `account` = {} ORDER BY `level` DESC, `name` LIMIT 20", account);
     }
 
-    void ShowStatus(ChatHandler& handler, uint32 account)
+    Player* OnlinePlayer(ObjectGuid guid)
     {
-        QueryResult r = LoginDatabase.Query("SELECT `id`, `type`, `live_name`, `ptr_name`, `template_index`, `state`, `message` FROM `mod_temucraft_ptr_copy` WHERE `account` = {} ORDER BY `id` DESC LIMIT 5", account);
+        Player* player = ObjectAccessor::FindConnectedPlayer(guid);
+        return player && player->IsInWorld() && player->GetSession() ? player : nullptr;
+    }
+
+    // counts the account's open requests first (MaxOpenRequests); the answer goes to the player when online
+    void RequestCopy(ObjectGuid playerGuid, uint32 account, LiveChar const& c, bool replace)
+    {
+        sCallbacks.AddCallback(LoginDatabase.AsyncQuery(Acore::StringFormat(
+            "SELECT COUNT(*) FROM `mod_temucraft_ptr_copy` WHERE `account` = {} AND `state` NOT IN ('done', 'failed')", account)))
+            .WithCallback([playerGuid, account, c, replace](QueryResult r)
+        {
+            Player* player = OnlinePlayer(playerGuid);
+            if (r && r->Fetch()[0].Get<uint64>() >= cfg.maxOpen)
+            {
+                if (player)
+                {
+                    ChatHandler handler(player->GetSession());
+                    handler.PSendSysMessage(TemucraftModuleText(MODULE, handler, 4, "|cff66ccffPTR:|r you already have {} copies on the way. Wait for them to finish (.ptr status)."), cfg.maxOpen);
+                }
+                return;
+            }
+            uint32 ptrRealm = cfg.ptr ? RealmId() : cfg.ptrRealm;
+            LoginDatabase.Execute("INSERT INTO `mod_temucraft_ptr_copy` (`account`, `type`, `live_realm`, `live_guid`, `live_name`, `ptr_realm`, `ptr_name`, `replace_old`, `message`) "
+                "VALUES ({}, 'copy', {}, {}, '{}', {}, '{}', {}, 'Waiting for Live.')", account, c.realm, c.guid, Esc(c.name), ptrRealm, Esc(c.name), replace ? 1 : 0);
+            if (player)
+            {
+                ChatHandler handler(player->GetSession());
+                handler.PSendSysMessage(TemucraftModuleText(MODULE, handler, 5, "|cff66ccffPTR:|r copy of {} asked for{}. It shows on the PTR character list in a minute or so; .ptr status shows how far it is."),
+                    c.name, replace ? TemucraftModuleText(MODULE, handler, 6, " (it replaces your earlier copy)") : "");
+            }
+        });
+    }
+
+    void ShowStatus(ObjectGuid playerGuid, uint32 account)
+    {
+        sCallbacks.AddCallback(LoginDatabase.AsyncQuery(Acore::StringFormat(
+            "SELECT `id`, `type`, `live_name`, `ptr_name`, `template_index`, `state`, `message` FROM `mod_temucraft_ptr_copy` WHERE `account` = {} ORDER BY `id` DESC LIMIT 5", account)))
+            .WithCallback([playerGuid](QueryResult r)
+        {
+            if (Player* player = OnlinePlayer(playerGuid))
+            {
+                ChatHandler handler(player->GetSession());
+                PrintStatus(handler, r);
+            }
+        });
+    }
+
+    void PrintStatus(ChatHandler& handler, QueryResult r)
+    {
         if (!r)
         {
             handler.SendSysMessage(TemucraftModuleText(MODULE, handler, 12, "|cff66ccffPTR:|r no copy requests yet."));
@@ -716,29 +759,39 @@ namespace TemucraftPtr
         return false;
     }
 
-    void ShowTemplates(Player* player, Creature* creature)
+    // the template list is world data that only changes by SQL: read once, not at every gossip
+    void LoadTemplates()
     {
-        ClearGossipMenuFor(player);
-        uint32 shown = 0;
+        sTemplates.clear();
+        if (!cfg.ptr || !cfg.templates)
+            return;
         if (QueryResult r = WorldDatabase.Query("SELECT `ID`, `Comment` FROM `mod_ptrtemplate_index` WHERE `Enable` = 1 ORDER BY `ID` LIMIT 25"))
             do
             {
                 Field* f = r->Fetch();
-                uint32 id = f[0].Get<uint8>();
-                AddGossipItemFor(player, GOSSIP_ICON_TRAINER, Acore::StringFormat(TemucraftModuleText(MODULE, player, 17, "Use template: {}"), f[1].Get<std::string>()),
-                    GOSSIP_SENDER_MAIN, ACTION_TEMPLATE + id, TemucraftModuleText(MODULE, player, 18, "This replaces your level, gear and spells with the template. Go on?"), 0, false);
-                ++shown;
+                sTemplates.emplace_back(f[0].Get<uint8>(), f[1].Get<std::string>());
             } while (r->NextRow());
+    }
+
+    void ShowTemplates(Player* player, Creature* creature)
+    {
+        ClearGossipMenuFor(player);
+        uint32 shown = 0;
+        for (auto const& [id, comment] : sTemplates)
+        {
+            AddGossipItemFor(player, GOSSIP_ICON_TRAINER, Acore::StringFormat(TemucraftModuleText(MODULE, player, 17, "Use template: {}"), comment),
+                GOSSIP_SENDER_MAIN, ACTION_TEMPLATE + id, TemucraftModuleText(MODULE, player, 18, "This replaces your level, gear and spells with the template. Go on?"), 0, false);
+            ++shown;
+        }
         if (!shown)
             ChatHandler(player->GetSession()).SendSysMessage(TemucraftModuleText(MODULE, player, 26, "|cff66ccffPTR:|r there are no templates on this PTR yet."));
         AddGossipItemFor(player, GOSSIP_ICON_CHAT, TemucraftModuleText(MODULE, player, 24, "Back"), GOSSIP_SENDER_MAIN, ACTION_MAIN);
         SendGossipMenuFor(player, QUARTERMASTER_TEXT, creature->GetGUID());
     }
 
-    void ShowCopyList(Player* player, Creature* creature)
+    void ShowCopyListNow(Player* player, Creature* creature, std::vector<LiveChar> list)
     {
         ClearGossipMenuFor(player);
-        std::vector<LiveChar> list = LiveCharsOf(player->GetSession()->GetAccountId());
         if (list.empty())
             ChatHandler(player->GetSession()).SendSysMessage(TemucraftModuleText(MODULE, player, 9, "|cff66ccffPTR:|r no Live characters are known for your account yet."));
         for (uint32 i = 0; i < list.size(); ++i)
@@ -750,6 +803,21 @@ namespace TemucraftPtr
         }
         AddGossipItemFor(player, GOSSIP_ICON_CHAT, TemucraftModuleText(MODULE, player, 24, "Back"), GOSSIP_SENDER_MAIN, ACTION_MAIN);
         SendGossipMenuFor(player, QUARTERMASTER_TEXT, creature->GetGUID());
+    }
+
+    // the menu opens when the login DB answered, if the player can still talk to the quartermaster
+    void ShowCopyList(Player* player, Creature* creature)
+    {
+        ObjectGuid const playerGuid = player->GetGUID(), creatureGuid = creature->GetGUID();
+        sCallbacks.AddCallback(LoginDatabase.AsyncQuery(LiveCharsQuery(player->GetSession()->GetAccountId())))
+            .WithCallback([playerGuid, creatureGuid](QueryResult r)
+        {
+            Player* player = OnlinePlayer(playerGuid);
+            if (!player)
+                return;
+            if (Creature* creature = player->GetNPCIfCanInteractWith(creatureGuid, UNIT_NPC_FLAG_GOSSIP))
+                ShowCopyListNow(player, creature, ReadLiveChars(std::move(r)));
+        });
     }
 
     bool PickedChar(Player* player, uint32 index, LiveChar& out)
@@ -782,7 +850,6 @@ namespace TemucraftPtr
                 CloseGossipMenuFor(player);
                 return true;
             }
-            ChatHandler handler(player->GetSession());
             if (action == ACTION_MAIN)
                 ShowMain(player, creature);
             else if (action == ACTION_SUPPLIES)
@@ -812,7 +879,7 @@ namespace TemucraftPtr
             else if (action == ACTION_STATUS && CopiesOn())
             {
                 CloseGossipMenuFor(player);
-                ShowStatus(handler, player->GetSession()->GetAccountId());
+                ShowStatus(player->GetGUID(), player->GetSession()->GetAccountId());
             }
             else if (action >= ACTION_COPY_PICK && action < ACTION_COPY_NEW && CopiesOn())
             {
@@ -834,7 +901,7 @@ namespace TemucraftPtr
                 LiveChar c;
                 CloseGossipMenuFor(player);
                 if (PickedChar(player, action - (replace ? ACTION_COPY_REPLACE : ACTION_COPY_NEW), c))
-                    RequestCopy(handler, player->GetSession()->GetAccountId(), c, replace);
+                    RequestCopy(player->GetGUID(), player->GetSession()->GetAccountId(), c, replace);
             }
             else
                 CloseGossipMenuFor(player);
@@ -882,7 +949,12 @@ namespace TemucraftPtr
     public:
         TemucraftPtrWorld() : WorldScript("TemucraftPtrWorld", { WORLDHOOK_ON_AFTER_CONFIG_LOAD, WORLDHOOK_ON_STARTUP, WORLDHOOK_ON_UPDATE }) { }
 
-        void OnAfterConfigLoad(bool /*reload*/) override { LoadConfig(); }
+        void OnAfterConfigLoad(bool reload) override
+        {
+            LoadConfig();
+            if (reload && cfg.quartermaster)
+                LoadTemplates();   // also picks up template changes made by SQL
+        }
 
         void OnStartup() override
         {
@@ -910,6 +982,7 @@ namespace TemucraftPtr
                 if (cfg.quartermaster)
                 {
                     LoadSupplies();
+                    LoadTemplates();
                     SpawnQuartermasters();
                 }
             }
@@ -976,7 +1049,7 @@ namespace TemucraftPtr
             Field* f = r->Fetch();
             LiveChar c{ f[0].Get<uint32>(), f[1].Get<uint32>(), f[2].Get<std::string>(), f[3].Get<uint8>() };
             bool replace = option && (*option == "replace" || *option == "Replace");
-            RequestCopy(*handler, account, c, replace);
+            RequestCopy(handler->GetSession()->GetPlayer()->GetGUID(), account, c, replace);
             return true;
         }
 
@@ -1004,7 +1077,7 @@ namespace TemucraftPtr
         {
             if (Off(handler))
                 return true;
-            ShowStatus(*handler, handler->GetSession()->GetAccountId());
+            ShowStatus(handler->GetSession()->GetPlayer()->GetGUID(), handler->GetSession()->GetAccountId());
             return true;
         }
 

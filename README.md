@@ -56,7 +56,9 @@ Temucraft.PTR.Templates.Enable = 1 # only with the mod-ptr-template fork
   usually takes one poll on Live and one on the PTR.
 - Live saves an online character before writing its copy (and waits `SaveDelay`, 3 s, for the save).
 - Nothing blocks the world thread for long: the polls are async queries; the dump is written and read on a helper
-  thread; only the dump load itself (the same step as `.pdump load`) runs on the world thread.
+  thread; only the dump load itself (the same step as `.pdump load`) runs on the world thread. The quartermaster's
+  menus, `.ptr status` and copy requests use async queries too, and the template list is read at startup and at
+  `.reload config` (a template added by SQL shows after `.reload config`).
 
 ### Settings (`conf/mod-temucraft-ptr.conf.dist`)
 
